@@ -7,7 +7,7 @@ Reuses the other two scripts (nothing in them is changed):
 
 Why a hybrid? ALS needs a user's history to build a taste vector, so it is weak for users with few
 positive reviews (most of them). The cluster list needs no personal history beyond the user's
-cluster, so it is what we fall back on. We test two ways to combine them:
+cluster, so it is a sensible fallback. We test two ways to combine them:
 
   fallback(t)  use the cluster list when the user has < t positive training reviews, else ALS.
   blend(a)     reciprocal-rank fusion of the two lists:
@@ -21,7 +21,6 @@ SAME users, so the comparison is fair.
 
 Outputs (in --out): hybrid_sweep.csv (validation), ranking_metrics.csv (test), hybrid_metrics.json
 """
-
 import argparse
 import json
 import os
@@ -49,7 +48,11 @@ def parse_args():
     p.add_argument("--k", type=int, default=8, help="K-Means clusters (take the best k from the K-Means sweep)")
     p.add_argument("--min-train-reviews", type=int, default=3, help="min reviews to be used in the K-Means fit")
     p.add_argument("--cluster-list", default="popular_recent", choices=["top_rated", "popular", "popular_recent"])
-    p.add_argument("--als-rank", type=int, default=32)
+    p.add_argument("--als-rank", type=int, default=0,
+                   help="0 = use the rank ALS selected (reads <als-results>/als_metrics.json), else 32")
+    p.add_argument("--als-results", default="results/als", help="where run_als.sh wrote its results")
+    p.add_argument("--blend-depth", type=int, default=50, help="list length used in the rank-fusion blend")
+    p.add_argument("--val-users", type=int, default=50000, help="validation users sampled (0 = all)")
     p.add_argument("--als-reg", type=float, default=0.1)
     p.add_argument("--als-alpha", type=float, default=20.0)
     p.add_argument("--max-iter", type=int, default=10)
@@ -64,7 +67,7 @@ def parse_args():
     return p.parse_args()
 
 
-def prepare(fit, holdout, items, as_of, args):
+def prepare(fit, holdout, items, as_of, args, n_users):
     """Fit K-Means + ALS on `fit`; return one row per eval user with both ranked lists (seen removed)."""
     gm = fit.agg(F.avg("rating")).first()[0]
     recent_from = (pd.Timestamp(as_of) - pd.Timedelta(days=365)).strftime("%Y-%m-%d")
@@ -81,7 +84,8 @@ def prepare(fit, holdout, items, as_of, args):
     clist = candidate_lists(fit.join(assign, "reviewer_id"), "cluster", args.candidates, args.prior, gm,
                             recent_from)[args.cluster_list].withColumnRenamed("cands", "ccands")
 
-    eval_users = make_eval_users(fit, holdout, args.eval_users, args.seed)
+    # --- ALS lists for the eval users
+    eval_users = make_eval_users(fit, holdout, n_users, args.seed)
     model_als, uidx, iidx = fit_implicit(fit, args.als_rank, args.als_reg, args.als_alpha, args.max_iter,
                                          args.seed, 1)
     with_als = recommend(model_als, uidx, iidx, eval_users, args.candidates, args.candidates)
@@ -93,16 +97,19 @@ def prepare(fit, holdout, items, as_of, args):
                   F.coalesce("n_pos", F.lit(0)).alias("n_pos"),
                   F.array_except(F.coalesce("cands", F.array().cast("array<string>")), F.col("seen")).alias("a"),
                   F.array_except(F.coalesce("ccands", F.array().cast("array<string>")), F.col("seen")).alias("c"))
+          # the blend only needs the head of each list: trimming makes it much cheaper
+          .withColumn("ab", F.slice("a", 1, args.blend_depth))
+          .withColumn("cb", F.slice("c", 1, args.blend_depth))
           .persist(StorageLevel.MEMORY_AND_DISK))
     df.count()
     return df, model_km
 
 
 def blend(alpha, rrf_k, kmax):
-    """Reciprocal-rank fusion of ALS list `a` and cluster list `c` -> top-kmax ids."""
-    sc = (f"IF(array_position(a, x) = 0, 0D, {alpha}D / ({rrf_k}D + array_position(a, x))) + "
-          f"IF(array_position(c, x) = 0, 0D, {1 - alpha}D / ({rrf_k}D + array_position(c, x)))")
-    return F.expr(f"slice(transform(sort_array(transform(array_distinct(concat(a, c)), "
+    """Reciprocal-rank fusion of the (trimmed) ALS list `ab` and cluster list `cb` -> top-kmax ids."""
+    sc = (f"IF(array_position(ab, x) = 0, 0D, {alpha}D / ({rrf_k}D + array_position(ab, x))) + "
+          f"IF(array_position(cb, x) = 0, 0D, {1 - alpha}D / ({rrf_k}D + array_position(cb, x)))")
+    return F.expr(f"slice(transform(sort_array(transform(array_distinct(concat(ab, cb)), "
                   f"x -> struct(({sc}) AS s, x AS id)), false), y -> y.id), 1, {kmax})")
 
 
@@ -125,6 +132,17 @@ def main():
     ks = [int(k) for k in args.topk.split(",")]
     kmax = max(ks)
     assert args.candidates > kmax
+
+    if args.als_rank == 0:                      # same ALS model as als_recommender.py selected
+        d = args.als_results + ("_quick" if args.quick and not args.als_results.endswith("_quick") else "")
+        path = f"{d}/als_metrics.json"
+        if os.path.exists(path):
+            sel = json.load(open(path))
+            args.als_rank, args.als_reg = int(sel["best_rank"]), float(sel["best_regParam"])
+            print(f"using ALS rank={args.als_rank} regParam={args.als_reg} from {path}", flush=True)
+        else:
+            args.als_rank = 32
+            print(f"{path} not found; using --als-rank 32", flush=True)
 
     builder = SparkSession.builder.appName("CS435 Final - hybrid recommender")
     if args.local:
@@ -151,7 +169,8 @@ def main():
     info["validation_start"] = val_start
     t = lap("load + split", t)
 
-    vdf, _ = prepare(fit_tr, val, items, val_start, args)
+    # ---- choose fallback threshold and blend weight on the validation period
+    vdf, _ = prepare(fit_tr, val, items, val_start, args, args.val_users)
     info["val_users"] = vdf.count()
     rows = []
     for name, expr in variants(args, kmax).items():
@@ -168,7 +187,8 @@ def main():
     info.update(best_fallback=best_fb, best_blend=best_bl)
     t = lap("validation (fit on pre-validation data)", t)
 
-    tdf, _ = prepare(train, test, items, args.cutoff, args)
+    # ---- refit on all training data, score on test once
+    tdf, _ = prepare(train, test, items, args.cutoff, args, args.eval_users)
     info["eval_users"] = tdf.count()
     allv = variants(args, kmax)
     keep = ["als_only", "cluster_only", best_fb, best_bl]

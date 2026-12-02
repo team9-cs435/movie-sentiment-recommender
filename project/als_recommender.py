@@ -53,6 +53,8 @@ def parse_args():
     p.add_argument("--candidates", type=int, default=150,
                    help="items requested per user before removing already-seen ones (must exceed max topk)")
     p.add_argument("--eval-users", type=int, default=0, help="evaluate on a random sample of N users (0 = all)")
+    p.add_argument("--val-users", type=int, default=50000,
+                   help="validation users sampled for model selection (0 = all); smaller = much faster")
     p.add_argument("--min-train-reviews", type=int, default=1,
                    help="drop users with fewer training reviews from ALS training")
     p.add_argument("--seed", type=int, default=42)
@@ -83,9 +85,10 @@ def make_eval_users(fit, holdout, n_users, seed):
 
 
 def build_index(df, col, name):
-    """Distributed string -> dense int index (zipWithIndex; nothing is collected to the driver)."""
+    """Distributed string -> dense int index. Sorted first so the mapping is deterministic;
+    nothing is collected to the driver (StringIndexer would collect every label)."""
     spark = df.sparkSession
-    rdd = df.select(col).distinct().rdd.zipWithIndex().map(lambda x: (x[0][0], int(x[1])))
+    rdd = df.select(col).distinct().sort(col).rdd.zipWithIndex().map(lambda x: (x[0][0], int(x[1])))
     return spark.createDataFrame(rdd, [col, name]).persist(StorageLevel.MEMORY_AND_DISK)
 
 
@@ -179,7 +182,7 @@ def main():
     t = lap("load + split", t)
 
     # ---- 2. choose rank / regParam on the validation period
-    val_users = make_eval_users(fit_tr, val, args.eval_users, args.seed)
+    val_users = make_eval_users(fit_tr, val, args.val_users, args.seed)
     info["val_users"] = val_users.count()
     sweep = []
     for rank in ranks:
@@ -216,7 +219,9 @@ def main():
     uidx_e = build_index(train, "reviewer_id", "user_idx")
     iidx_e = build_index(train, "movie_id", "item_idx")
     tr_e = (train.join(uidx_e, "reviewer_id").join(iidx_e, "movie_id")
-            .select("user_idx", "item_idx", F.col("rating").cast("float")))
+            .select("user_idx", "item_idx",
+                    # ALS has no bias term: train on rating - global mean, add it back below
+                    (F.col("rating") - F.lit(global_mean)).cast("float").alias("rating")))
     als_e = ALS(rank=args.rating_rank, regParam=args.rating_reg, maxIter=args.max_iter,
                 userCol="user_idx", itemCol="item_idx", ratingCol="rating", seed=args.seed,
                 coldStartStrategy="nan")
@@ -226,7 +231,7 @@ def main():
           .join(uidx_e, "reviewer_id", "left").join(iidx_e, "movie_id", "left"))
     pred = model_e.transform(tp.filter(F.col("user_idx").isNotNull() & F.col("item_idx").isNotNull()))
     clip = lambda c: F.greatest(F.lit(1.0), F.least(F.lit(5.0), c))                    # noqa: E731
-    known = (pred.filter(~F.isnan("prediction")).withColumn("p", clip(F.col("prediction")))
+    known = (pred.filter(~F.isnan("prediction")).withColumn("p", clip(F.col("prediction") + F.lit(global_mean)))
              .agg(F.count("*").alias("n"),
                   F.sqrt(F.avg((F.col("p") - F.col("rating")) ** 2)).alias("als_rmse"),
                   F.avg(F.abs(F.col("p") - F.col("rating"))).alias("als_mae"),
@@ -235,7 +240,7 @@ def main():
     # all test ratings: unknown user/item (cold start) falls back to the global mean
     allr = (tp.join(pred.select("row_id", "prediction"), "row_id", "left")
             .withColumn("p", clip(F.when(F.col("prediction").isNull() | F.isnan("prediction"),
-                                         F.lit(global_mean)).otherwise(F.col("prediction"))))
+                                         F.lit(global_mean)).otherwise(F.col("prediction") + F.lit(global_mean))))
             .agg(F.count("*").alias("n"),
                  F.sqrt(F.avg((F.col("p") - F.col("rating")) ** 2)).alias("rmse"),
                  F.avg(F.abs(F.col("p") - F.col("rating"))).alias("mae"),
