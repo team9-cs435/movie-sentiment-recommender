@@ -1,5 +1,8 @@
 import streamlit as st
 import pandas as pd
+from pathlib import Path
+from model_loader import recommend, predict_sentiment
+from streamlit_images import render_movie_card
 
 # Must be the absolute first Streamlit command
 st.set_page_config(
@@ -193,6 +196,8 @@ elif st.session_state.navigation == "onboarding":
 
         if st.button("Generate Recommendations", type="primary"):
             curr = st.session_state.current_user
+            st.session_state.users[curr]["genre"] = fav_genre
+            st.session_state.users[curr]["viewing_freq"] = viewing_freq
             # Initialize seeds with default 5-star rating
             for show in watchlist_seed:
                 st.session_state.users[curr]["watched"][show] = 5.0
@@ -220,6 +225,38 @@ elif st.session_state.navigation == "dashboard":
             st.session_state.navigation = "auth"
             st.rerun()
     st.markdown("</div>", unsafe_allow_html=True)
+
+    page = st.radio("Dashboard section", ["Recommendations", "Sentiment predictor", "Research dashboard"], horizontal=True)
+    if page == "Sentiment predictor":
+        st.subheader("Review sentiment predictor")
+        review = st.text_area("Enter a movie review")
+        if st.button("Analyze review"):
+            try:
+                label, negative, positive = predict_sentiment(review)
+                st.write(f"Prediction: **{label}**")
+                st.write(f"Negative: {negative:.2%} | Positive: {positive:.2%}")
+                st.progress(positive)
+            except Exception as exc:
+                st.error(f"Prediction failed: {exc}")
+        st.caption("Binary classifier: neutral and mixed reviews receive a positive or negative label.")
+        st.stop()
+    if page == "Research dashboard":
+        st.subheader("Do movie and television reviews become harsher over time?")
+        charts = Path(__file__).resolve().parent / "results" / "charts"
+        for title, names in [
+            ("Overall rating trends", ["yearly_ratings.png", "yearly_negative_reviews.png", "yearly_review_counts.png"]),
+            ("Same-product trends", ["product_trend_percentages.png", "product_rating_slopes.png", "product_negative_slopes.png"]),
+            ("Observed product age", ["observed_age_rating.png", "observed_age_negative.png", "observed_age_activity.png", "observed_age_groups.png", "observed_age_matched_yearly.png", "observed_age_matched_negative.png"]),
+        ]:
+            st.markdown(f"### {title}")
+            for name in names:
+                path = charts / name
+                if path.exists():
+                    st.image(str(path), use_container_width=True)
+                else:
+                    st.caption(f"Pending chart: {name}")
+        st.caption("Observed age is years since first observed review, not release age.")
+        st.stop()
 
     # Sidebar CRUD Management Hub
     with st.sidebar:
@@ -251,7 +288,14 @@ elif st.session_state.navigation == "dashboard":
     st.subheader("🔥 Recommended For You")
 
     user_hidden = st.session_state.hidden_items.get(curr_id, [])
-    active_catalog = [m for m in st.session_state.catalog if m["title"] not in user_hidden]
+    try:
+        with st.spinner("Loading recommendations..."):
+            source, movies = recommend(curr_id, user_info.get("genre", ""))
+        st.caption(source)
+        active_catalog = [m for m in movies if m["title"] not in user_hidden and m["title"] not in user_info.get("watched", {})]
+    except Exception as exc:
+        st.error(f"Recommendation service unavailable: {exc}")
+        active_catalog = []
 
     cols = st.columns(min(len(active_catalog), 4) if active_catalog else 1)
 
@@ -261,8 +305,7 @@ elif st.session_state.navigation == "dashboard":
         for idx, movie in enumerate(active_catalog):
             col_idx = idx % len(cols)
             with cols[col_idx]:
-                st.image(movie["url"], use_container_width=True)
-                st.caption(movie["title"])
+                render_movie_card(movie["title"], movie["url"])
                 if st.button("🚫 Don't Recommend", key=f"hide_{movie['id']}_{idx}"):
                     if curr_id not in st.session_state.hidden_items:
                         st.session_state.hidden_items[curr_id] = []
