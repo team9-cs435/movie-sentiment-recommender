@@ -20,6 +20,20 @@ training data and scored on the test period once, next to the pure ALS and pure 
 SAME users, so the comparison is fair.
 
 Outputs (in --out): hybrid_sweep.csv (validation), ranking_metrics.csv (test), hybrid_metrics.json
+
+Serving export for the Streamlit app (--export DIR, usually on HDFS). After the evaluation, the method
+with the best validation NDCG@10 (ALS only, cluster only, the best fallback or the best blend) is
+refit on ALL reviews, train and test, because the app should know everything, and written to DIR:
+  user_clusters/   reviewer_id, cluster              } sorted by reviewer_id, so looking up one
+  user_stats/      reviewer_id, n_pos, seen[]        } user only reads a small part of the files
+  user_index/      reviewer_id, user_idx             } (ALS ids)
+  item_index/      movie_id, item_idx
+  als_model/       implicit ALS model (pyspark.ml.recommendation.ALSModel)
+  cluster_lists/   cluster, rank, movie_id           the per-cluster --cluster-list ranking
+  popular_list/    rank, movie_id                    the same ranking over everyone (new profiles)
+  hybrid_config/   one JSON line: which method, its t or alpha, rrf_k, blend_depth, k, ALS settings
+--export-only skips the evaluation and reuses the choice saved in <out>/hybrid_metrics.json.
+model_loader.py reads these files to serve recommendations.
 """
 import argparse
 import json
@@ -64,15 +78,24 @@ def parse_args():
     p.add_argument("--prior", type=float, default=20.0)
     p.add_argument("--eval-users", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
-    return p.parse_args()
+    p.add_argument("--export", default=None,
+                   help="also write the serving files for the app here (e.g. hdfs:///TermProject/serving)")
+    p.add_argument("--export-only", action="store_true",
+                   help="skip the evaluation; export with the settings saved in <out>/hybrid_metrics.json")
+    p.add_argument("--popular-size", type=int, default=1000,
+                   help="length of the everyone-list for new profiles (long enough to filter by genre)")
+    p.add_argument("--export-partitions", type=int, default=32, help="files per per-user export table")
+    args = p.parse_args()
+    if args.export_only and not args.export:
+        p.error("--export-only needs --export DIR")
+    return args
 
 
-def prepare(fit, holdout, items, as_of, args, n_users):
-    """Fit K-Means + ALS on `fit`; return one row per eval user with both ranked lists (seen removed)."""
+def cluster_users(fit, items, as_of, args):
+    """K-Means user clusters (same features / scaling as kmeans_recommender) on the reviews in `fit`.
+    Returns (assign: reviewer_id -> cluster, KMeans model, global mean rating, start of the 'recent' year)."""
     gm = fit.agg(F.avg("rating")).first()[0]
     recent_from = (pd.Timestamp(as_of) - pd.Timedelta(days=365)).strftime("%Y-%m-%d")
-
-    # --- K-Means user clusters (same features / scaling as kmeans_recommender)
     users, feats = user_features(fit, items, as_of)
     users = VectorAssembler(inputCols=feats, outputCol="raw").transform(users)
     fit_set = users.filter(F.col("n_train") >= args.min_train_reviews)
@@ -81,6 +104,12 @@ def prepare(fit, holdout, items, as_of, args, n_users):
     model_km = KMeans(k=args.k, featuresCol="features", predictionCol="cluster", initMode="k-means||",
                       maxIter=40, seed=args.seed).fit(scaler.transform(fit_set))
     assign = model_km.transform(users.select("reviewer_id", "features")).select("reviewer_id", "cluster")
+    return assign, model_km, gm, recent_from
+
+
+def prepare(fit, holdout, items, as_of, args, n_users):
+    """Fit K-Means + ALS on `fit`; return one row per eval user with both ranked lists (seen removed)."""
+    assign, model_km, gm, recent_from = cluster_users(fit, items, as_of, args)
     clist = candidate_lists(fit.join(assign, "reviewer_id"), "cluster", args.candidates, args.prior, gm,
                             recent_from)[args.cluster_list].withColumnRenamed("cands", "ccands")
 
@@ -122,6 +151,64 @@ def variants(args, kmax):
     for a in [float(v) for v in args.alphas.split(",")]:
         out[f"hybrid_blend_a{a}"] = blend(a, args.rrf_k, kmax)
     return out
+
+
+def parse_variant(name):
+    """'hybrid_fallback_t3' -> {'method': 'fallback', 't': 3}; 'hybrid_blend_a0.7' -> {'method': 'blend',
+    'alpha': 0.7}; 'als_only' / 'cluster_only' -> {'method': name}."""
+    if name.startswith("hybrid_fallback_t"):
+        return {"method": "fallback", "t": int(name[len("hybrid_fallback_t"):])}
+    if name.startswith("hybrid_blend_a"):
+        return {"method": "blend", "alpha": float(name[len("hybrid_blend_a"):])}
+    return {"method": name}
+
+
+def export_serving(reviews, items, args, variant, dest):
+    """Refit the chosen hybrid on ALL reviews and write the files model_loader.py serves from."""
+    spark = reviews.sparkSession
+    dest = dest.rstrip("/")
+    last = reviews.agg(F.max("review_ts")).first()[0]
+    as_of = (pd.Timestamp(last) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    everything = reviews.persist(StorageLevel.MEMORY_AND_DISK)
+
+    assign, _, gm, recent_from = cluster_users(everything, items, as_of, args)
+    assign = assign.persist(StorageLevel.MEMORY_AND_DISK)
+    lists = candidate_lists(everything.join(assign, "reviewer_id"), "cluster", args.candidates, args.prior,
+                            gm, recent_from)[args.cluster_list]
+    popular = candidate_lists(everything.withColumn("everyone", F.lit(0)), "everyone", args.popular_size,
+                              args.prior, gm, recent_from)[args.cluster_list]
+    model, uidx, iidx = fit_implicit(everything, args.als_rank, args.als_reg, args.als_alpha, args.max_iter,
+                                     args.seed, 1)
+    stats = everything.groupBy("reviewer_id").agg(F.sum("pos").alias("n_pos"),
+                                                   F.collect_set("movie_id").alias("seen"))
+
+    def by_user(df):            # range-partitioned + sorted: Parquet min/max stats then skip most files
+        return df.repartitionByRange(args.export_partitions, "reviewer_id").sortWithinPartitions("reviewer_id")
+
+    def ranked(df, *keys):      # ordered id array -> one row per (keys..., rank, movie_id)
+        return (df.select(*keys, F.posexplode("cands").alias("pos", "movie_id"))
+                .select(*keys, (F.col("pos") + 1).alias("rank"), "movie_id"))
+
+    def write(df, name):
+        df.write.mode("overwrite").parquet(f"{dest}/{name}")
+
+    write(by_user(assign), "user_clusters")
+    write(by_user(stats), "user_stats")
+    write(by_user(uidx), "user_index")
+    write(iidx, "item_index")
+    write(ranked(lists, "cluster"), "cluster_lists")
+    write(ranked(popular), "popular_list")
+    model.write().overwrite().save(f"{dest}/als_model")
+
+    cfg = {**parse_variant(variant), "variant": variant, "rrf_k": args.rrf_k, "blend_depth": args.blend_depth,
+           "candidates": args.candidates, "k": args.k, "cluster_list": args.cluster_list,
+           "als_rank": args.als_rank, "als_regParam": args.als_reg, "as_of": as_of,
+           "users": assign.count(), "als_users": uidx.count()}
+    (spark.createDataFrame([(json.dumps(cfg),)], "value string").coalesce(1)
+     .write.mode("overwrite").text(f"{dest}/hybrid_config"))
+    assign.unpersist()
+    everything.unpersist()
+    return cfg
 
 
 def main():
@@ -169,6 +256,22 @@ def main():
     info["validation_start"] = val_start
     t = lap("load + split", t)
 
+    if args.export_only:
+        # Reuse the method chosen (and the K-Means / ALS settings used) by an earlier full run.
+        path = f"{out}/hybrid_metrics.json"
+        if not os.path.exists(path):
+            raise SystemExit(f"--export-only: {path} not found; run once without --export-only first")
+        prev = json.load(open(path))
+        if "serving_method" not in prev:
+            raise SystemExit(f"--export-only: {path} predates the export step; rerun without --export-only")
+        args.k, args.cluster_list = int(prev["k"]), prev["cluster_list"]
+        args.als_rank, args.als_reg = int(prev["als_rank"]), float(prev["als_regParam"])
+        cfg = export_serving(reviews, items, args, prev["serving_method"], args.export)
+        t = lap(f"export ({prev['serving_method']}) -> {args.export}", t)
+        print(json.dumps(cfg, indent=1), flush=True)
+        spark.stop()
+        return
+
     # ---- choose fallback threshold and blend weight on the validation period
     vdf, _ = prepare(fit_tr, val, items, val_start, args, args.val_users)
     info["val_users"] = vdf.count()
@@ -184,7 +287,9 @@ def main():
     vdf.unpersist()
     best_fb = sweep[sweep.method.str.startswith("hybrid_fallback")].sort_values("ndcg@10", ascending=False).iloc[0].method
     best_bl = sweep[sweep.method.str.startswith("hybrid_blend")].sort_values("ndcg@10", ascending=False).iloc[0].method
-    info.update(best_fallback=best_fb, best_blend=best_bl)
+    # what the app serves: the best of everything tried, judged on validation only (never on test)
+    serving = sweep.sort_values(["ndcg@10", "method"], ascending=[False, True]).iloc[0].method
+    info.update(best_fallback=best_fb, best_blend=best_bl, serving_method=serving)
     t = lap("validation (fit on pre-validation data)", t)
 
     # ---- refit on all training data, score on test once
@@ -200,6 +305,12 @@ def main():
     metrics = pd.concat(rows).merge(pd.DataFrame(covs), on="method", how="left")
     metrics.to_csv(f"{out}/ranking_metrics.csv", index=False)
     t = lap("test evaluation", t)
+
+    if args.export:
+        tdf.unpersist()
+        train.unpersist()
+        info["export"] = export_serving(reviews, items, args, serving, args.export)
+        t = lap(f"export ({serving}) -> {args.export}", t)
 
     timings["total"] = round(time.time() - t_start, 1)
     info["seconds"] = timings

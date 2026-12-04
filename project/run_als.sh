@@ -19,4 +19,5 @@ spark-submit \
   --executor-memory 1800m \
   --conf spark.pyspark.python="$PY" \
   --conf spark.sql.shuffle.partitions=200 \
+  --py-files kmeans_recommender.py \
   als_recommender.py "$@" 2>&1 | tee "$LOG"

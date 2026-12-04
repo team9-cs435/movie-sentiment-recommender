@@ -9,6 +9,10 @@ Two ALS models, because the two questions need different objectives:
   * implicit ALS   - trained on positive reviews (rating >= 4) as "this user liked this item".
                      Used for top-K ranking (Precision/Recall/NDCG/Hit @K, coverage).
   * explicit ALS   - trained on the star ratings. Used for rating prediction (RMSE / MAE).
+                     "Baseline + latent factors" (Koren, Bell & Volinsky 2009): ALS is fit to the
+                     residual rating - (global mean + user bias + item bias), because Spark's ALS has
+                     no bias terms and on raw ratings sparse users collapse towards 0 stars. The
+                     same setup tune_ml_model.py found best (regParam 1.0).
 
 Hyper-parameters (rank, regParam) for the ranking model are chosen on a VALIDATION period
 (the last --val-days days before the cutoff), never on the test period. The chosen model is then
@@ -17,7 +21,8 @@ refit on all training data and scored on the test period exactly once.
 Outputs (in --out):
   als_sweep.csv        validation NDCG@10 etc. for every (rank, regParam) tried
   ranking_metrics.csv  same columns as the K-Means file (method = als_implicit), per user segment
-  rating_metrics.csv   RMSE / MAE of explicit ALS (+ global-mean baseline on the same rows)
+  rating_metrics.csv   RMSE / MAE of explicit ALS, plus the global-mean and user+item-bias
+                       baselines on the same rows
   als_metrics.json     run info and timings
 """
 import argparse
@@ -48,7 +53,10 @@ def parse_args():
     p.add_argument("--alpha", type=float, default=20.0, help="implicit-feedback confidence scale")
     p.add_argument("--max-iter", type=int, default=10)
     p.add_argument("--rating-rank", type=int, default=32, help="rank of the explicit (rating) ALS")
-    p.add_argument("--rating-reg", type=float, default=0.1)
+    p.add_argument("--rating-reg", type=float, default=1.0,
+                   help="regParam of the explicit ALS (1.0 = best in tune_ml_model.py)")
+    p.add_argument("--bias-reg", type=float, default=10.0,
+                   help="shrinkage of the user/item biases towards 0 (in pseudo-ratings)")
     p.add_argument("--topk", default="5,10,20", help="K values for the ranking metrics")
     p.add_argument("--candidates", type=int, default=150,
                    help="items requested per user before removing already-seen ones (must exceed max topk)")
@@ -90,6 +98,19 @@ def build_index(df, col, name):
     spark = df.sparkSession
     rdd = df.select(col).distinct().sort(col).rdd.zipWithIndex().map(lambda x: (x[0][0], int(x[1])))
     return spark.createDataFrame(rdd, [col, name]).persist(StorageLevel.MEMORY_AND_DISK)
+
+
+def bias_terms(train, global_mean, reg):
+    """Shrunk item and user biases (the 'baseline predictor'): item bias first, then the user bias
+    on what the item bias leaves. Dividing by (n + reg) pulls biases with few ratings towards 0."""
+    mu = F.lit(global_mean)
+    b_item = (train.groupBy("movie_id")
+              .agg((F.sum(F.col("rating") - mu) / (F.count("*") + F.lit(reg))).alias("b_item"))
+              .persist(StorageLevel.MEMORY_AND_DISK))
+    b_user = (train.join(b_item, "movie_id").groupBy("reviewer_id")
+              .agg((F.sum(F.col("rating") - mu - F.col("b_item")) / (F.count("*") + F.lit(reg))).alias("b_user"))
+              .persist(StorageLevel.MEMORY_AND_DISK))
+    return b_item, b_user
 
 
 def fit_implicit(fit, rank, reg, alpha, max_iter, seed, min_reviews):
@@ -216,42 +237,47 @@ def main():
     t = lap("final implicit ALS + test ranking", t)
 
     # ---- 4. explicit ALS for rating prediction on ALL test ratings
+    # Baseline + latent factors: ALS only learns what global mean + user bias + item bias miss.
+    b_item, b_user = bias_terms(train, global_mean, args.bias_reg)
     uidx_e = build_index(train, "reviewer_id", "user_idx")
     iidx_e = build_index(train, "movie_id", "item_idx")
-    tr_e = (train.join(uidx_e, "reviewer_id").join(iidx_e, "movie_id")
+    tr_e = (train.join(b_item, "movie_id").join(b_user, "reviewer_id")
+            .join(uidx_e, "reviewer_id").join(iidx_e, "movie_id")
             .select("user_idx", "item_idx",
-                    # ALS has no bias term: train on rating - global mean, add it back below
-                    (F.col("rating") - F.lit(global_mean)).cast("float").alias("rating")))
+                    (F.col("rating") - F.lit(global_mean) - F.col("b_user") - F.col("b_item"))
+                    .cast("float").alias("rating")))
     als_e = ALS(rank=args.rating_rank, regParam=args.rating_reg, maxIter=args.max_iter,
                 userCol="user_idx", itemCol="item_idx", ratingCol="rating", seed=args.seed,
                 coldStartStrategy="nan")
     model_e = als_e.fit(tr_e)
+    # Persisted so the row ids stay fixed: monotonically_increasing_id can change on recomputation.
     tp = (test.select("reviewer_id", "movie_id", "rating")
           .withColumn("row_id", F.monotonically_increasing_id())      # test can repeat (user, item) pairs
-          .join(uidx_e, "reviewer_id", "left").join(iidx_e, "movie_id", "left"))
+          .join(uidx_e, "reviewer_id", "left").join(iidx_e, "movie_id", "left")
+          .join(b_user, "reviewer_id", "left").join(b_item, "movie_id", "left")
+          .withColumn("base", F.lit(global_mean) + F.coalesce("b_user", F.lit(0.0)) + F.coalesce("b_item", F.lit(0.0)))
+          .persist(StorageLevel.MEMORY_AND_DISK))
     pred = model_e.transform(tp.filter(F.col("user_idx").isNotNull() & F.col("item_idx").isNotNull()))
     clip = lambda c: F.greatest(F.lit(1.0), F.least(F.lit(5.0), c))                    # noqa: E731
-    known = (pred.filter(~F.isnan("prediction")).withColumn("p", clip(F.col("prediction") + F.lit(global_mean)))
-             .agg(F.count("*").alias("n"),
-                  F.sqrt(F.avg((F.col("p") - F.col("rating")) ** 2)).alias("als_rmse"),
-                  F.avg(F.abs(F.col("p") - F.col("rating"))).alias("als_mae"),
-                  F.sqrt(F.avg((F.lit(global_mean) - F.col("rating")) ** 2)).alias("g_rmse"),
-                  F.avg(F.abs(F.lit(global_mean) - F.col("rating"))).alias("g_mae")).first())
-    # all test ratings: unknown user/item (cold start) falls back to the global mean
-    allr = (tp.join(pred.select("row_id", "prediction"), "row_id", "left")
-            .withColumn("p", clip(F.when(F.col("prediction").isNull() | F.isnan("prediction"),
-                                         F.lit(global_mean)).otherwise(F.col("prediction") + F.lit(global_mean))))
-            .agg(F.count("*").alias("n"),
-                 F.sqrt(F.avg((F.col("p") - F.col("rating")) ** 2)).alias("rmse"),
-                 F.avg(F.abs(F.col("p") - F.col("rating"))).alias("mae"),
-                 F.sqrt(F.avg((F.lit(global_mean) - F.col("rating")) ** 2)).alias("g_rmse"),
-                 F.avg(F.abs(F.lit(global_mean) - F.col("rating"))).alias("g_mae")).first())
-    rating = pd.DataFrame([
-        {"predictor": "global_mean", "rmse": allr["g_rmse"], "mae": allr["g_mae"], "rows": "all test"},
-        {"predictor": "als_explicit_fallback_global", "rmse": allr["rmse"], "mae": allr["mae"], "rows": "all test"},
-        {"predictor": "global_mean", "rmse": known["g_rmse"], "mae": known["g_mae"], "rows": "known user+item"},
-        {"predictor": "als_explicit", "rmse": known["als_rmse"], "mae": known["als_mae"], "rows": "known user+item"},
-    ])
+    scored = (tp.join(pred.select("row_id", "prediction"), "row_id", "left")
+              .withColumn("known", F.col("prediction").isNotNull() & ~F.isnan("prediction"))
+              # unknown user or item (cold start): no factor term, just the baseline
+              .withColumn("p_als", clip(F.col("base") + F.when(F.col("known"), F.col("prediction")).otherwise(0.0)))
+              .withColumn("p_bias", clip(F.col("base")))
+              .withColumn("p_global", F.lit(global_mean)))
+
+    def errors(df):
+        return df.agg(F.count("*").alias("n"),
+                      *[e for p in ("p_global", "p_bias", "p_als")
+                        for e in (F.sqrt(F.avg((F.col(p) - F.col("rating")) ** 2)).alias(f"{p}_rmse"),
+                                  F.avg(F.abs(F.col(p) - F.col("rating"))).alias(f"{p}_mae"))]).first()
+
+    allr, known = errors(scored), errors(scored.filter("known"))
+    names = {"p_global": "global_mean", "p_bias": "user_item_bias", "p_als": "als_explicit"}
+    rating = pd.DataFrame(
+        [{"predictor": names[p], "rmse": r[f"{p}_rmse"], "mae": r[f"{p}_mae"], "rows": rows}
+         for rows, r in (("all test", allr), ("known user+item", known)) for p in names])
+    tp.unpersist()
     rating.to_csv(f"{out}/rating_metrics.csv", index=False)
     info.update(test_ratings=allr["n"], test_ratings_known_user_item=known["n"])
     t = lap("explicit ALS + rating metrics", t)
