@@ -1,0 +1,28 @@
+{
+  "data": "hdfs:///user/wilvalen/final_project/clean",
+  "cutoff": "2020-01-01",
+  "train_reviews": 14771597,
+  "train_mean_rating": 4.283663912574923,
+  "recent_window_start": "2019-01-01",
+  "train_users": 5594845,
+  "kmeans_fit_users": 1328344,
+  "eval_users": 316740,
+  "train_catalog_items": 627233,
+  "relevant_test_items": 730733,
+  "share_relevant_items_seen_in_train": 0.5912912103326387,
+  "test_users_total": 1314422,
+  "best_k_by_silhouette": 8,
+  "test_ratings": 2386953,
+  "test_share_known_user": 0.4256895716002787,
+  "test_share_known_item": 0.5452457589236152,
+  "seconds": {
+    "load + split": 8.2,
+    "user features": 25.3,
+    "evaluation set": 15.1,
+    "global baselines": 12.1,
+    "k-means sweep + cluster recommenders": 211.1,
+    "cluster profiles": 2.1,
+    "rating-prediction baselines": 27.6,
+    "total": 301.5
+  }
+}
